@@ -10,7 +10,7 @@ from __future__ import annotations
 from .model import TRAIT_KEYS, Personality
 
 
-def build_block(p: Personality | None, *, max_chars: int = 600) -> str:
+def build_block(p: Personality | None, *, max_chars: int = 600, extra_hints: str = "") -> str:
     """生成注入段。没有画像返回空串。"""
     if p is None or p.version <= 0:
         return ""
@@ -245,6 +245,7 @@ def build_block(p: Personality | None, *, max_chars: int = 600) -> str:
         "[人称]\n"
         "对方说的「我」是他自己，「你」是你；你回话时，「我」是你自己、「你」是他。"
         "引用或复述他的话时，人称要换过来（他说「我」→ 你说「你」，他说「你」→ 你说「我」）。别把人称搞反。\n"
+        + (f"[你能做的事]\n{str(extra_hints).strip()}\n" if str(extra_hints or "").strip() else "")
         + body
     )
 

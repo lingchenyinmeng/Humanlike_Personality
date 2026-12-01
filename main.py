@@ -330,7 +330,11 @@ class HumanLikePersonality(Star):
             if p is None and self.store is not None:
                 p = await self.store.latest()
                 self.current = p
-            block = build_block(p, max_chars=int(self.conf.get("inject_max_chars", 1450) or 1450))
+            block = build_block(
+                p,
+                max_chars=int(self.conf.get("inject_max_chars", 1450) or 1450),
+                extra_hints=str(self.conf.get("extra_hints") or ""),
+            )
             if not block:
                 return
             extra = await self._dynamic_hints(event, p)
