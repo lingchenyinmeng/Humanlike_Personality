@@ -79,7 +79,7 @@ class Adaptations:
     goals: list[str] = field(default_factory=list)           # 当前惦记的事
     coping: str = ""                                          # 遇到压力时的应对方式
     # 依恋层级：Bowlby 说的 attachment hierarchy——同一个人对不同对象可以是不同档。
-    # 不压成一个总分，按人记。{"噩壤": "偏焦虑", "鲸宝": "安全型"}
+    # 不压成一个总分，按人记。{"张三": "偏焦虑", "李四": "安全型"}
     attachment_levels: dict[str, str] = field(default_factory=dict)
     # 对没特别记过的人是什么档
     attachment_default: str = ""
@@ -419,7 +419,7 @@ class Schema:
 class Core:
     """核心层：最不该变的东西。
 
-    铃光说的三件事都落在这：
+    机器人说的三件事都落在这：
     1. 「底线能拦下不该记的」→ boundaries（记忆入库时要对照它）
     2. 「稳定下来别再变」→ locked（一旦确立，自动演化不许动它）
     3. 「被换掉这件事留个位置」→ existence_*（不是自己瞎想的，是写下来的）

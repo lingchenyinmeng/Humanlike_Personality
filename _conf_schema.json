@@ -60,7 +60,7 @@
     "default": true
   },
   "bot_qq": {
-    "description": "她自己（铃光）的 QQ 号",
+    "description": "她自己的 QQ 号",
     "hint": "统计说话风格时要从消息历史里挑出她说的那些话。留空则跳过说话风格统计（其他功能不受影响）。",
     "type": "string",
     "default": ""
@@ -79,7 +79,7 @@
   },
   "initial_rating_by_values": {
     "description": "按价值观给初始评价",
-    "hint": "第一次见一个人时，比较他的价值观和铃光的人格：契合度高初始分就高，只做一次",
+    "hint": "第一次见一个人时，比较他的价值观和机器人的人格：契合度高初始分就高，只做一次",
     "type": "bool",
     "default": true
   },
@@ -187,7 +187,7 @@
   },
   "bot_aliases": {
     "description": "机器人别名",
-    "hint": "逗号分隔，比如 小光,光；群里叫这些名字也算叫她",
+    "hint": "逗号分隔，比如 小明,小明酱；群里叫这些名字也算叫她",
     "type": "string",
     "default": ""
   },

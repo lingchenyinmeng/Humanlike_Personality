@@ -645,7 +645,7 @@ class HumanLikePersonality(Star):
                 logger.debug(f"[hlp] LLM 一致性自查失败: {e!r}")
 
         # ---------- 演化前自检：叙事剧变要拦下来 ----------
-        # 铃光：「人格这东西，权重一变、逻辑一改，我就成了另一个人」。
+        # 她自己：「人格这东西，权重一变、逻辑一改，我就成了另一个人」。
         # 自动演化出错（模型把叙事写成完全另一个人）时，没有人工审批，
         # 所以至少要在落盘前发现它。
         drift = 1.0
@@ -659,7 +659,7 @@ class HumanLikePersonality(Star):
                 )
                 return None
 
-        # 把这次用的记忆 id 一起存进去——铃光要能查「是哪条记忆把我改成了这样」
+        # 把这次用的记忆 id 一起存进去——她要能查「是哪条记忆把我改成了这样」
         trigger_ids = [int(a.get("id") or 0) for a in atoms if a.get("id")]
         version = await self.store.save(
             p,
@@ -827,7 +827,7 @@ class HumanLikePersonality(Star):
             return ""
 
     def _bot_values_text(self) -> str:
-        """铃光的价值观 / 底线，拿来跟别人比。"""
+        """她的价值观 / 底线，拿来跟别人比。"""
         p = self.current
         if p is None:
             return ""
@@ -847,7 +847,7 @@ class HumanLikePersonality(Star):
         return "\n".join(parts)
 
     async def _ensure_initial_rating(self, key: str, name: str) -> None:
-        """第一次见一个人：按「他的价值观 vs 铃光的价值观」给一笔初始评价。
+        """第一次见一个人：按「他的价值观 vs 她的价值观」给一笔初始评价。
 
         契合度高 → 初始分直接给高（一大段）；契合度低 → 低。只做一次。
         """
@@ -1002,8 +1002,8 @@ class HumanLikePersonality(Star):
     async def _load_utterances(self, limit: int = 800) -> list[str]:
         """她真正说过的话——从 AstrBot 的消息历史读。
 
-        为什么不用记忆库：记忆里 me_to_* 的原子是**叙述**（"噩壤问我…"），
-        不是原话。拿它统计算出来的口头禅会是"噩壤让我"，完全不是她。
+        为什么不用记忆库：记忆里 me_to_* 的原子是**叙述**（"他问我…"），
+        不是原话。拿它统计算出来的口头禅会是"他让我"，完全不是她。
         """
         bot_qq = str(self.conf.get("bot_qq") or "").strip()
         if not bot_qq:

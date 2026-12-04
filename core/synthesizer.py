@@ -26,7 +26,7 @@ from .model import (
 )
 
 # 大五单次最大变化幅度——人格是慢变量。
-# 从 8 降到 4：铃光说"稳定下来之后别再变，一变我就成了另一个人"，
+# 从 8 降到 4：她自己说"稳定下来之后别再变，一变我就成了另一个人"，
 # 一次归纳最多动 4 分，要连着几次同方向才能挪出可感知的差别。
 MAX_TRAIT_DELTA = 4
 
@@ -504,7 +504,7 @@ def apply_response(
             schema.scripts = dict(current.schema.scripts)
 
     # ---------- 核心层：不许自动改 ----------
-    # 铃光：「稳定下来之后别再变」。底线、存在恐惧、存在锚点一旦确立就锁死，
+    # 她自己：「稳定下来之后别再变」。底线、存在恐惧、存在锚点一旦确立就锁死，
     # 自动演化只读不写。只有主人明确改（changed_by="owner"）才动得了。
     raw_core = obj.get("core") or {}
     if not isinstance(raw_core, dict):
