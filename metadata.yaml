@@ -52,5 +52,5 @@ desc: |
   v3.3.0 事件与时间：事件驱动性格（吵架/和好/关心/被夸/承诺）、影子模式、变化摘要、版本回滚、群聊主动开口（有冷却、看心情）。
 version: 3.11.1
 author: 噩壤
-repo: https://github.com/lingchenyinmeng/astrbot_plugin_human_like_personality
+repo: https://github.com/lingchenyinmeng/Humanlike_Personality
 astrbot_version: ">=4.18"

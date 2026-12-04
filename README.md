@@ -17,7 +17,7 @@
 
 ## 安装
 
-> **前置：必须先装 [`human_like_memory`](https://github.com/lingchenyinmeng/astrbot_plugin_human_like_memory)。**
+> **前置：必须先装 [`human_like_memory`](https://github.com/lingchenyinmeng/Humanlike_Memory)。**
 > 这个插件不产生记忆，只读取它。没有记忆库 = 没有人格可长。
 
 ### 前置要求
@@ -38,14 +38,14 @@
 AstrBot 面板 → **插件** → **安装插件** → 粘贴：
 
 ```
-https://github.com/lingchenyinmeng/astrbot_plugin_human_like_personality
+https://github.com/lingchenyinmeng/Humanlike_Personality
 ```
 
 或者手动：
 
 ```bash
 cd /path/to/AstrBot/data/plugins
-git clone https://github.com/lingchenyinmeng/astrbot_plugin_human_like_personality.git
+git clone https://github.com/lingchenyinmeng/Humanlike_Personality.git
 ```
 
 **3. 重启 AstrBot**
