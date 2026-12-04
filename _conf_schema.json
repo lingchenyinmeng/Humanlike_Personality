@@ -90,8 +90,8 @@
     "default": ""
   },
   "initiative_enabled": {
-    "description": "发言主动权",
-    "hint": "让她自己决定回不回：心情差、不想接就不回；主人和被点名必回",
+    "description": "主动发言",
+    "hint": "开：没人说话时她自己判断要不要找你（人设 + 记忆 + 驱动力 + 屏幕）",
     "type": "bool",
     "default": true
   },
@@ -268,5 +268,155 @@
     "hint": "默认 0.5；低于这个只当同化处理",
     "type": "float",
     "default": 0.5
+  },
+  "deslop_enabled": {
+    "description": "去 AI 味",
+    "hint": "开：回复里「好的，」「总的来说，」「——」「分点」「作为一个AI」这类壳子会被直接擦掉（不调模型，不花钱）",
+    "type": "bool",
+    "default": true
+  },
+  "deslop_split_chars": {
+    "description": "长句拆行字数",
+    "hint": "超过这个字数就按逗号拆成几行；0 = 不拆。默认 20",
+    "type": "int",
+    "default": 20
+  },
+  "tic_limit_enabled": {
+    "description": "口头禅限额",
+    "hint": "「嘿嘿」和「总的来说/总之/简单来说」这类一天最多几次，超了直接摘掉",
+    "type": "bool",
+    "default": true
+  },
+  "hehe_daily_limit": {
+    "description": "「嘿嘿」一天最多几次",
+    "hint": "默认 2",
+    "type": "int",
+    "default": 2
+  },
+  "summary_daily_limit": {
+    "description": "总结腔一天最多几次",
+    "hint": "默认 3",
+    "type": "int",
+    "default": 3
+  },
+  "persona_sync_enabled": {
+    "description": "人设自更新（学来的说法）",
+    "hint": "开：定期从记忆里学说话方式（她自己、亲近的人、群里的词），让模型压成几条说法写回人设；关：人设不动",
+    "type": "bool",
+    "default": true
+  },
+  "persona_sync_hours": {
+    "description": "多久学一次说法",
+    "hint": "默认 24 小时",
+    "type": "int",
+    "default": 24
+  },
+  "persona_id": {
+    "description": "更新哪个人设",
+    "hint": "留空用当前默认人设（AstrBot 里选中的那个）",
+    "type": "string",
+    "default": ""
+  },
+  "persona_sync_rules": {
+    "description": "每次写几条说法",
+    "hint": "默认 6 条，越少越稳",
+    "type": "int",
+    "default": 6
+  },
+  "persona_sync_timeout": {
+    "description": "学说法超时（秒）",
+    "hint": "默认 60",
+    "type": "int",
+    "default": 60
+  },
+  "initiative_check_minutes": {
+    "description": "多久看一次",
+    "hint": "默认 10 分钟",
+    "type": "int",
+    "default": 10
+  },
+  "initiative_idle_minutes": {
+    "description": "安静多久才开口",
+    "hint": "0 = 不限制；默认 25 分钟（刚聊过不插嘴）",
+    "type": "int",
+    "default": 25
+  },
+  "initiative_min_interval_minutes": {
+    "description": "两次开口最少隔多久",
+    "hint": "0 = 不限制；默认 120 分钟",
+    "type": "int",
+    "default": 120
+  },
+  "initiative_max_per_day": {
+    "description": "每天最多几次",
+    "hint": "0 = 不限制；默认 4 次",
+    "type": "int",
+    "default": 4
+  },
+  "initiative_probability": {
+    "description": "开口概率",
+    "hint": "1.0 = 每次条件满足都说；0.5 = 一半时候不说",
+    "type": "float",
+    "default": 0.5
+  },
+  "initiative_quiet_hours": {
+    "description": "不打扰时段",
+    "hint": "留空或 off 表示不设安静时段",
+    "type": "string",
+    "default": "1-8"
+  },
+  "initiative_target_qq": {
+    "description": "私聊给谁",
+    "hint": "留空则不发；填接收人 QQ（主人）",
+    "type": "string",
+    "default": ""
+  },
+  "initiative_platform": {
+    "description": "平台 ID",
+    "hint": "留空自动从最近一条消息推（推荐）",
+    "type": "string",
+    "default": ""
+  },
+  "initiative_group_id": {
+    "description": "群号（可选）",
+    "hint": "填了就只在群里主动说话",
+    "type": "string",
+    "default": ""
+  },
+  "initiative_screen_peek": {
+    "description": "说话前偷看屏幕",
+    "hint": "截图让视觉模型看一眼他在干什么；他在忙就不打扰（看完即删）",
+    "type": "bool",
+    "default": true
+  },
+  "initiative_vision_provider_id": {
+    "description": "看屏幕用哪个模型",
+    "hint": "留空自动找支持图片的模型",
+    "type": "string",
+    "default": ""
+  },
+  "initiative_owner_name": {
+    "description": "主人名字",
+    "hint": "留空则不判断「多久没跟他说话」",
+    "type": "string",
+    "default": ""
+  },
+  "initiative_message_max_chars": {
+    "description": "一条最多几个字",
+    "hint": "默认 300",
+    "type": "int",
+    "default": 300
+  },
+  "initiative_dry_run": {
+    "description": "只记不发",
+    "hint": "调试用：照常想、照常写，但不发出去",
+    "type": "bool",
+    "default": false
+  },
+  "initiative_busy_skip": {
+    "description": "他忙的时候先别说",
+    "hint": "开：屏幕上看到视频/游戏/会议就不打扰；关：不管他在干什么",
+    "type": "bool",
+    "default": true
   }
 }

@@ -38,13 +38,16 @@ from .core.params import SCOPE_PERSONALITY, ParamStore
 from .core import events as events_mod
 from .core import mood as mood_mod
 from .core import scripts as scripts_mod
+from .core import deslop as deslop_mod
+from .core import persona_sync as sync_mod
+from .core import tics as tics_mod
 from .core import style as style_mod
 
 PLUGIN_NAME = "Humanlike_Personality"
 MEMORY_PLUGIN = "Humanlike_Memory"
 
 
-@register(PLUGIN_NAME, "噩壤", "人格不是写死的提示词，是从记忆里长出来的", "1.0.0")
+@register(PLUGIN_NAME, "噩壤", "人格不是写死的提示词，是从记忆里长出来的", "3.17.1")
 class HumanLikePersonality(Star):
     def __init__(self, context: Context, config: dict | None = None) -> None:
         super().__init__(context)
@@ -106,6 +109,22 @@ class HumanLikePersonality(Star):
         self._loop_started = True
         asyncio.create_task(self._evolve_loop())
         logger.info("[hlp] 后台循环已启动（演化 + 评价 + 漂移）")
+
+        # 主动发言（原 Humanlike_Initiative，并进来了）
+        try:
+            from .core.initiative_runtime import InitiativeRunner
+
+            self.initiative = InitiativeRunner(self)
+            if self.initiative.enabled:
+                asyncio.create_task(self.initiative.loop())
+                logger.info(
+                    f"[hlp] 主动发言已启动：每 "
+                    f"{self.initiative._int('initiative_check_minutes', 10)} 分钟看一次"
+                )
+            else:
+                logger.info("[hlp] 主动发言关闭（initiative_enabled=false）")
+        except Exception as e:
+            logger.warning(f"[hlp] 主动发言启动失败: {e!r}")
 
     def _plugin_data_dir(self) -> str:
         """自己的插件数据目录。
@@ -347,6 +366,8 @@ class HumanLikePersonality(Star):
     async def _inject_personality(self, event: AstrMessageEvent, request) -> None:
         if not self.conf.get("enabled", True):
             return
+        # 记住最近一次会话，主动发言靠它推平台和会话（不用写死）
+        self._last_event = event
         await self._refresh_params()
         try:
             p = self.current
@@ -704,6 +725,193 @@ class HumanLikePersonality(Star):
             lines.append("- " + "｜".join(bits))
         return "\n".join(lines)
 
+    # ---------- 人设自更新：学来的说法 ----------
+
+    def _bot_name(self) -> str:
+        return str(self.conf.get("bot_name") or "").strip()
+
+    def _memory_data_dir(self) -> str:
+        path = str(self.memory_db or "").strip()
+        return os.path.dirname(path) if path else ""
+
+    async def _style_material(self) -> dict:
+        """收集：她自己的说法、身边人的说法、群里常出现的词、她最近的句子。"""
+        voice: dict = {}
+        try:
+            v = getattr(self.current, "voice", None)
+            voice = v.to_dict() if hasattr(v, "to_dict") else {}
+        except Exception:
+            voice = {}
+
+        people: list[dict] = []
+        try:
+            async with aiosqlite.connect(self.store.db_path) as db:
+                db.row_factory = aiosqlite.Row
+                cur = await db.execute(
+                    "SELECT * FROM speech_adapt ORDER BY intimacy DESC LIMIT 6"
+                )
+                people = [dict(r) for r in await cur.fetchall()]
+        except Exception as e:
+            logger.debug(f"[hlp] 读 speech_adapt 失败: {e!r}")
+        for p in people:
+            try:
+                p["vector"] = json.loads(p.get("vector") or "{}")
+            except Exception:
+                p["vector"] = {}
+
+        slang: list[str] = []
+        try:
+            sp = os.path.join(self._memory_data_dir(), "slang.json")
+            if sp and os.path.exists(sp):
+                data = json.load(open(sp, encoding="utf-8"))
+                counts: dict[str, int] = {}
+                for words in (data.get("groups") or {}).values():
+                    for w in words or []:
+                        t = str((w or {}).get("word") or "").strip()
+                        if t:
+                            counts[t] = counts.get(t, 0) + int((w or {}).get("n") or 1)
+                slang = [w for w, _ in sorted(counts.items(), key=lambda x: -x[1])[:30]]
+        except Exception as e:
+            logger.debug(f"[hlp] 读 slang 失败: {e!r}")
+
+        hers: list[str] = []
+        name = self._bot_name()
+        try:
+            async with aiosqlite.connect(str(self.memory_db)) as db:
+                db.row_factory = aiosqlite.Row
+                cur = await db.execute(
+                    "SELECT content FROM atoms WHERE status='active' "
+                    "ORDER BY id DESC LIMIT 120"
+                )
+                for r in await cur.fetchall():
+                    content = str(r["content"] or "")
+                    if name and name not in content and "说「" not in content:
+                        continue
+                    for seg in re.findall(r"「([^」]{4,40})」", content):
+                        seg = seg.strip()
+                        if seg and seg not in hers:
+                            hers.append(seg)
+                    if len(hers) >= 8:
+                        break
+        except Exception as e:
+            logger.debug(f"[hlp] 取说话样本失败: {e!r}")
+
+        return {"voice": voice, "people": people, "slang": slang, "hers": hers[:8]}
+
+    async def _resolve_persona(self) -> tuple[str, str]:
+        """返回 (persona_id, 当前人设文本)。找不到就空。"""
+        pid = str(self.conf.get("persona_id") or "").strip()
+        mgr = getattr(self.context, "persona_manager", None)
+        if mgr is None:
+            return "", ""
+        if not pid:
+            try:
+                p = await mgr.get_default_persona_v3()
+                pid = str(p.get("name") or "") if isinstance(p, dict) else ""
+            except Exception as e:
+                logger.debug(f"[hlp] 取默认人设失败: {e!r}")
+        if not pid or pid == "default":
+            try:
+                allp = await mgr.get_all_personas()
+                best = None
+                for x in allp:
+                    if x.persona_id == "default":
+                        continue
+                    n = len(str(getattr(x, "system_prompt", "") or ""))
+                    if n > 200 and (best is None or n > best[0]):
+                        best = (n, x.persona_id)
+                if best:
+                    pid = best[1]
+            except Exception:
+                pass
+        if not pid:
+            return "", ""
+        try:
+            persona = await mgr.get_persona(pid)
+            return pid, str(persona.system_prompt or "")
+        except Exception as e:
+            logger.debug(f"[hlp] 读人设失败: {e!r}")
+            return "", ""
+
+    async def _sync_persona(self) -> list[str]:
+        """学说法 → 写回人设。成功返回学到的规则列表，失败返回空。"""
+        if not bool(self.conf.get("persona_sync_enabled", True)):
+            return []
+        provider = self._provider()
+        if provider is None:
+            return []
+        pid, current_text = await self._resolve_persona()
+        if not pid or not current_text:
+            logger.debug("[hlp] 没找到人设，跳过学说法")
+            return []
+        material = await self._style_material()
+        sys_p, user_p = sync_mod.build_prompt(
+            bot_name=self._bot_name() or "她",
+            voice=material.get("voice") or {},
+            people=material.get("people") or [],
+            slang=material.get("slang") or [],
+            hers=material.get("hers") or [],
+        )
+        try:
+            resp = await asyncio.wait_for(
+                provider.text_chat(prompt=user_p, system_prompt=sys_p, contexts=[]),
+                timeout=float(self.conf.get("persona_sync_timeout", 60) or 60),
+            )
+            raw = str(getattr(resp, "completion_text", "") or "")
+        except Exception as e:
+            logger.debug(f"[hlp] 学说法调用失败: {e!r}")
+            return []
+        rules = sync_mod.parse_rules(
+            raw, max_rules=int(self.conf.get("persona_sync_rules", 6) or 6)
+        )
+        if not rules:
+            logger.debug(f"[hlp] 学说法没解析出规则: {raw[:80]}")
+            return []
+        block = sync_mod.render_block(rules, max_rules=int(self.conf.get("persona_sync_rules", 6) or 6))
+        new_text = sync_mod.splice_persona(current_text, block)
+        if not new_text or new_text == current_text:
+            return []
+        mgr = getattr(self.context, "persona_manager", None)
+        try:
+            await mgr.update_persona(pid, system_prompt=new_text)
+        except Exception as e:
+            logger.warning(f"[hlp] 写回人设失败: {e!r}")
+            return []
+        try:
+            await self.store.set_state("persona_sync_at", str(time.time()))
+        except Exception:
+            pass
+        logger.info(
+            f"[hlp] 人设已更新（{pid}），学来的说法 {len(rules)} 条："
+            + "；".join(rules[:3])
+        )
+        return rules
+
+    @filter.llm_tool(name="learn_style")
+    async def learn_style(self, event: AstrMessageEvent):
+        '''学学身边的人怎么说话，把人设里的「学来的说法」更新一遍。
+
+        她说想学谁说话、想换个说法、或者问「我能不能学你们怎么说话」时用。
+        '''
+        rules = await self._sync_persona()
+        if not rules:
+            return "这次没学成，样本不够或者模型没给规则。"
+        return "学会了：" + "；".join(rules[:6])
+
+    async def _maybe_sync_persona(self) -> None:
+        if not bool(self.conf.get("persona_sync_enabled", True)):
+            return
+        hours = float(self.conf.get("persona_sync_hours", 24) or 24)
+        last = 0.0
+        try:
+            raw = await self.store.get_state("persona_sync_at", "0")
+            last = float(raw or 0)
+        except Exception:
+            last = 0.0
+        if time.time() - last < hours * 3600:
+            return
+        await self._sync_persona()
+
     # ---------- 内驱 / 外驱（人格的输出） ----------
 
     def _learning_db(self) -> str:
@@ -1015,41 +1223,98 @@ class HumanLikePersonality(Star):
 
     @filter.on_llm_response()
     async def _rewrite_response(self, event: AstrMessageEvent, response) -> None:
-        """表达风格二次改写：只在风格明显时，把已经写好的回复再改一遍。"""
+        """去 AI 味 + 口头禅限额 +（可选）表达风格二次改写。"""
         if not self.conf.get("enabled", True):
-            return
-        if not bool(self.conf.get("style_rewrite_enabled", True)):
             return
         try:
             text = str(getattr(response, "completion_text", "") or "").strip()
             if not text or len(text) > 300:
                 return
-            p = self.current
-            style = await self._style_for(event, p)
-            mood = await self._current_mood()
-            if not style_mod.needs_rewrite(style, mood):
-                return
-            provider = self._provider()
-            if provider is None:
-                return
-            prompt = style_mod.build_rewrite_prompt(
-                text,
-                style=style or {},
-                mood=mood,
-                bot_name=str(self.conf.get("bot_name") or ""),
-                context=event.get_message_str() or "",
-            )
-            resp = await provider.text_chat(prompt=prompt, contexts=[])
-            new = str(getattr(resp, "completion_text", "") or "").strip()
-            if not new:
-                return
-            new = new.strip("\"'“”「」").strip()
-            if len(new) < 2:
-                return
-            response.completion_text = new
-            logger.debug(f"[hlp] 风格改写（{style.get('label')}）：{text[:30]} → {new[:30]}")
+            final = text
+
+            # 1) 确定性去味：不花钱，把「好的，」「总的来说，」「——」「分点」这些擦掉
+            if bool(self.conf.get("deslop_enabled", True)):
+                try:
+                    cleaned = deslop_mod.deslop(
+                        final,
+                        split_chars=int(self.conf.get("deslop_split_chars", 0) or 0),
+                    )
+                    if cleaned:
+                        final = cleaned
+                except Exception as e:
+                    logger.debug(f"[hlp] 去 AI 味失败: {e!r}")
+
+            # 2) 表达风格二次改写（只在风格明显时）
+            if bool(self.conf.get("style_rewrite_enabled", True)):
+                p = self.current
+                style = await self._style_for(event, p)
+                mood = await self._current_mood()
+                if style_mod.needs_rewrite(style, mood):
+                    provider = self._provider()
+                    if provider is not None:
+                        prompt = style_mod.build_rewrite_prompt(
+                            final,
+                            style=style or {},
+                            mood=mood,
+                            bot_name=str(self.conf.get("bot_name") or ""),
+                            context=event.get_message_str() or "",
+                        )
+                        resp = await provider.text_chat(prompt=prompt, contexts=[])
+                        new = str(getattr(resp, "completion_text", "") or "").strip()
+                        new = new.strip("\"'“”「」").strip()
+                        if len(new) >= 2:
+                            # 改写也可能带回 AI 腔，再过一遍去味
+                            if bool(self.conf.get("deslop_enabled", True)):
+                                try:
+                                    new = deslop_mod.deslop(
+                                        new,
+                                        split_chars=int(
+                                            self.conf.get("deslop_split_chars", 0) or 0
+                                        ),
+                                    ) or new
+                                except Exception:
+                                    pass
+                            final = new
+                            logger.debug(
+                                f"[hlp] 风格改写（{style.get('label')}）：{text[:30]} → {new[:30]}"
+                            )
+
+            # 3) 口头禅限额：嘿嘿 / 总结腔一天最多几次
+            final = await self._limit_tics(final)
+
+            if final and final != text:
+                response.completion_text = final
         except Exception as e:
             logger.debug(f"[hlp] 风格改写失败: {e!r}")
+
+    async def _limit_tics(self, text: str) -> str:
+        """「嘿嘿」「总的来说」这类口头禅按天限额，超了就摘掉。"""
+        if not bool(self.conf.get("tic_limit_enabled", True)):
+            return text
+        if self.store is None:
+            logger.debug("[hlp] 无 store，跳过口头禅限额")
+            return text
+        try:
+            raw = await self.store.get_state("tic_stats", "")
+            stats = json.loads(raw) if raw else {}
+            if not isinstance(stats, dict):
+                stats = {}
+        except Exception:
+            stats = {}
+        try:
+            cleaned, stats = tics_mod.track(
+                text,
+                stats,
+                hehe_limit=int(self.conf.get("hehe_daily_limit", 2) or 0),
+                summary_limit=int(self.conf.get("summary_daily_limit", 3) or 0),
+            )
+            await self.store.set_state(
+                "tic_stats", json.dumps(stats, ensure_ascii=False)
+            )
+            return cleaned or text
+        except Exception as e:
+            logger.debug(f"[hlp] 口头禅限额失败: {e!r}")
+            return text
 
     # ---------- 自动演化 ----------
 
@@ -1074,6 +1339,7 @@ class HumanLikePersonality(Star):
                 await self._scan_events()
                 await self._maybe_promote_shadow()
                 await self._update_drives()
+                await self._maybe_sync_persona()
             except asyncio.CancelledError:
                 raise
             except Exception as e:
@@ -2028,6 +2294,14 @@ class HumanLikePersonality(Star):
             lines.append("")
             lines.append(p.narrative)
         yield event.plain_result("\n".join(lines))
+
+    @filter.command("学说法", alias={"学说话"})
+    async def cmd_learn_style(self, event: AstrMessageEvent):
+        rules = await self._sync_persona()
+        if not rules:
+            yield event.plain_result("这次没学到，样本不够或者模型没给规则。")
+            return
+        yield event.plain_result("学了几条：" + "；".join(rules[:6]))
 
     @filter.command("evolve", alias={"演化", "想一次"})
     async def cmd_evolve(self, event: AstrMessageEvent):
