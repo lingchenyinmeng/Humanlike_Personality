@@ -32,13 +32,16 @@ from .core.store import PersonalityStore
 from .core.synthesizer import build_prompt, apply_response, synthesize
 from .core import adapt as adapt_mod
 from .core import decision as decision_mod
+from .core import drives as drives_mod
+from .core import schema_guard as guard_mod
+from .core.params import SCOPE_PERSONALITY, ParamStore
 from .core import events as events_mod
 from .core import mood as mood_mod
 from .core import scripts as scripts_mod
 from .core import style as style_mod
 
-PLUGIN_NAME = "astrbot_plugin_human_like_personality"
-MEMORY_PLUGIN = "astrbot_plugin_human_like_memory"
+PLUGIN_NAME = "Humanlike_Personality"
+MEMORY_PLUGIN = "Humanlike_Memory"
 
 
 @register(PLUGIN_NAME, "噩壤", "人格不是写死的提示词，是从记忆里长出来的", "1.0.0")
@@ -50,6 +53,9 @@ class HumanLikePersonality(Star):
         self.store: PersonalityStore | None = None
         self.current: Personality | None = None
         self.memory_db: str | None = None
+        self.params = ParamStore(self._plugin_data_dir(), SCOPE_PERSONALITY)
+        self._eff_params: dict = {}
+        self._params_ts = 0.0
         self._evolve_lock = asyncio.Lock()
         self._last_check = 0.0
         # 昵称 → QQ，评价统一键到 QQ，避免同一个人两套评价
@@ -69,8 +75,24 @@ class HumanLikePersonality(Star):
         os.makedirs(data_dir, exist_ok=True)
         self.store = PersonalityStore(os.path.join(data_dir, "personality.db"))
         await self.store.initialize()
+        # 面板 API（页面在 views/dashboard/）
+        try:
+            from .core.page_api import PageApi
+
+            self.page_api = PageApi(self)
+            self.page_api.register_routes()
+            logger.info("[hlp] 面板 API 已注册")
+        except Exception as e:
+            logger.warning(f"[hlp] 面板 API 注册失败（不影响人格功能）: {e!r}")
         self.memory_db = self._find_memory_db()
         self.current = await self.store.latest()
+        # 自我模型：启动时同步一次（表空/名字改了都能补上）
+        try:
+            await self._update_self_profile(
+                int(getattr(self.current, "version", 0) or 0)
+            )
+        except Exception as e:
+            logger.debug(f"[hlp] 初始化自我模型失败: {e!r}")
         logger.info(
             f"[hlp] 人格插件就绪 | 当前版本 "
             f"{self.current.version if self.current else '无'} | 记忆库 {self.memory_db or '未找到'}"
@@ -325,6 +347,7 @@ class HumanLikePersonality(Star):
     async def _inject_personality(self, event: AstrMessageEvent, request) -> None:
         if not self.conf.get("enabled", True):
             return
+        await self._refresh_params()
         try:
             p = self.current
             if p is None and self.store is not None:
@@ -332,20 +355,529 @@ class HumanLikePersonality(Star):
                 self.current = p
             block = build_block(
                 p,
-                max_chars=int(self.conf.get("inject_max_chars", 1450) or 1450),
+                max_chars=int(self._eff("inject_max_chars", 1450) or 1450),
                 extra_hints=str(self.conf.get("extra_hints") or ""),
             )
             if not block:
                 return
+            # 统一的「我」：三插件用同一份自我模型说话
+            if bool(self.conf.get("self_inject_enabled", True)):
+                try:
+                    me = await self._self_profile()
+                    me_name = str(me.get("name") or self.conf.get("bot_name") or "").strip()
+                    identity = str(me.get("identity") or "").strip()
+                    if me_name:
+                        head = f"【我】我是{me_name}"
+                        if identity:
+                            head += f"：{identity}"
+                        block = head + "\n" + block
+                except Exception:
+                    pass
             extra = await self._dynamic_hints(event, p)
             if extra:
                 block = block + "\n\n" + extra
+            if bool(self.conf.get("drives_inject", True)):
+                try:
+                    drive_block = drives_mod.format_block(
+                        await self._drives(),
+                        max_chars=int(self._eff("drives_inject_chars", 160) or 160),
+                    )
+                except Exception:
+                    drive_block = ""
+                if drive_block:
+                    block = block + "\n\n" + drive_block
             sp = getattr(request, "system_prompt", "") or ""
             if block in sp:
                 return
             setattr(request, "system_prompt", (sp.rstrip() + "\n\n" + block).strip())
         except Exception as e:
             logger.debug(f"[hlp] 注入失败: {e!r}")
+
+    def _eff(self, key: str, default):
+        """实际生效值：共享参数 > 配置 > 默认。"""
+        try:
+            if key in self._eff_params:
+                return self._eff_params[key]
+        except Exception:
+            pass
+        return self.conf.get(key, default)
+
+    async def _refresh_params(self) -> None:
+        if time.time() - self._params_ts < 60:
+            return
+        try:
+            self._eff_params = await self.params.all_effective(
+                {
+                    "inject_max_chars": self.conf.get("inject_max_chars", 1450),
+                    "drives_inject_chars": self.conf.get("drives_inject_chars", 160),
+                }
+            )
+            self._params_ts = time.time()
+        except Exception as e:
+            logger.debug(f"[hlp] 读共享参数失败: {e!r}")
+
+    async def _auto_tune_params(self, drives: dict) -> None:
+        """按驱动力调别的插件的参数：怕被忘 → 记忆忘慢点；好奇重 → 学快点。"""
+        if not bool(self.conf.get("auto_tune_enabled", True)):
+            return
+        try:
+            def _pick(words: tuple[str, ...]) -> float:
+                best = 0.0
+                for d in drives.get("internal") or []:
+                    text = f"{d.get('key') or ''} {d.get('name') or ''}"
+                    if any(w in text for w in words):
+                        best = max(best, float(d.get("weight") or 0))
+                return best
+
+            # 模型给的 key 是自由的（fear_forgotten / human_talk…），按名字认
+            fear = _pick(("忘", "丢", "被换", "fear", "forgot", "abandon", "tool"))
+            curiosity = _pick(("好奇", "想学", "想知道", "弄明白", "curiosity", "learn"))
+            mem = ParamStore(self._plugin_data_dir(), "memory")
+            learn = ParamStore(self._plugin_data_dir(), "learning")
+            if fear >= 0.6:
+                scale = round(min(2.5, 1.0 + fear), 2)
+                ok, _, actual = await mem.set(
+                    "ttl_scale", scale, by="personality",
+                    reason=f"怕被忘（{fear:.2f}）→ 记忆留久一点",
+                )
+                if ok:
+                    logger.info(f"[hlp] 自动调记忆寿命倍率 → {actual}")
+            if curiosity >= 0.7:
+                ok, _, actual = await learn.set(
+                    "growth_per_hour", 0.07, by="personality",
+                    reason=f"好奇重（{curiosity:.2f}）→ 想学得勤一点",
+                )
+                if ok:
+                    logger.info(f"[hlp] 自动调求知欲增长速度 → {actual}")
+        except Exception as e:
+            logger.debug(f"[hlp] 自动调参失败: {e!r}")
+
+    # ---------- 自我模型（三个插件共用的「我」） ----------
+
+    @staticmethod
+    def _pick_identity(p) -> str:
+        """从人格里压出一句「我是谁」。"""
+        if p is None:
+            return ""
+        narrative = str(getattr(p, "narrative", "") or "").strip()
+        if narrative:
+            first = re.split(r"[。！？\n]", narrative)[0].strip()
+            if first:
+                return first[:120]
+        gestalt = getattr(p, "gestalt", None)
+        whole = str(getattr(gestalt, "emergent_whole", "") or "").strip()
+        if whole:
+            return re.split(r"[。！？\n]", whole)[0].strip()[:120]
+        return ""
+
+    @staticmethod
+    def _pick_style(p) -> str:
+        """说话风格压成一行。"""
+        if p is None:
+            return ""
+        voice = getattr(p, "voice", None)
+        if voice is None:
+            return ""
+        bits: list[str] = []
+        for attr, label in (
+            ("tone", "语气"), ("catchphrases", "口头禅"), ("sentence_len", "句子长度"),
+            ("emoji_habit", "表情习惯"), ("summary", "风格"),
+        ):
+            v = getattr(voice, attr, None)
+            if isinstance(v, list) and v:
+                bits.append(f"{label}：" + "、".join(str(x) for x in v[:3]))
+            elif isinstance(v, (int, float)) and v:
+                bits.append(f"{label}：{v}")
+            elif isinstance(v, str) and v.strip():
+                bits.append(f"{label}：{v.strip()[:30]}")
+        return "；".join(bits)[:160]
+
+    async def _update_self_profile(self, version: int = 0) -> dict:
+        """写一次自我模型（hlp 是唯一的写方）。"""
+        p = self.current
+        if p is None and self.store is not None:
+            p = await self.store.latest()
+            self.current = p
+        boundaries = []
+        core = getattr(p, "core", None) if p is not None else None
+        if core is not None:
+            for attr in ("boundaries", "bottom_lines"):
+                v = getattr(core, attr, None)
+                if isinstance(v, list):
+                    boundaries = [str(x) for x in v if str(x).strip()][:8]
+                if boundaries:
+                    break
+        aliases: list[str] = []
+        raw = str(self.conf.get("self_aliases") or "").strip()
+        if raw:
+            aliases = [x.strip() for x in re.split(r"[,，、\s]+", raw) if x.strip()]
+        ver = int(version or getattr(p, "version", 0) or 0)
+        # 发展阶段：碎片期 → 成形期 → 稳定期
+        atoms_n = await self._memory_atom_count()
+        stage = "碎片期" if (atoms_n < 500 or ver < 10) else (
+            "成形期" if (atoms_n < 2000 or ver < 50) else "稳定期"
+        )
+        # 连续性：这一版叙事和上一版像不像
+        continuity = 0.0
+        try:
+            if p is not None and ver > 1:
+                prev_p = await self.store.get_version(ver - 1)
+                if prev_p is not None:
+                    continuity = round(
+                        self._text_similarity(
+                            str(getattr(p, "narrative", "") or ""),
+                            str(getattr(prev_p, "narrative", "") or ""),
+                        ),
+                        2,
+                    )
+        except Exception:
+            continuity = 0.0
+        data = {
+            "version": ver,
+            "name": str(self.conf.get("bot_name") or "").strip(),
+            "aliases": aliases,
+            "identity": self._pick_identity(p),
+            "style": self._pick_style(p),
+            "boundaries": boundaries,
+            "stage": stage,
+            "continuity": continuity,
+        }
+        if self.store is not None:
+            await self.store.set_self_profile(data)
+        self._self_cache = data
+        return data
+
+    async def _memory_atom_count(self) -> int:
+        path = str(self.memory_db or "").strip()
+        if not path:
+            return 0
+        try:
+            uri = f"file:{path.replace(os.sep, '/')}?mode=ro"
+            async with aiosqlite.connect(uri, uri=True) as db:
+                cur = await db.execute(
+                    "SELECT COUNT(*) FROM atoms WHERE status IN ('active','candidate')"
+                )
+                row = await cur.fetchone()
+            return int((row or [0])[0] or 0)
+        except Exception:
+            return 0
+
+    async def _check_schema(self, atoms: list[dict], prev) -> str:
+        """新经历是同化还是顺应？顺应就记一条冲突，并给演化一句提示。"""
+        if not atoms:
+            return ""
+        provider = self._provider()
+        if provider is None:
+            return ""
+        sch = getattr(prev, "schema", None) if prev is not None else None
+        adapt = getattr(prev, "adaptations", None) if prev is not None else None
+        sys_p, user_p = guard_mod.build_guard_prompt(
+            self_schema=list(getattr(sch, "self_schema", []) or []) if sch else [],
+            owner_schema=str(getattr(sch, "owner_schema", "") or "") if sch else "",
+            others_schema=str(getattr(sch, "others_schema", "") or "") if sch else "",
+            role_schema=str(getattr(sch, "role_schema", "") or "") if sch else "",
+            values=list(getattr(adapt, "values", []) or []) if adapt else [],
+            narrative=str(getattr(prev, "narrative", "") or "") if prev else "",
+            atoms_text="\n".join(
+                f"- {str(a.get('content') or a.get('summary') or '')[:90]}"
+                for a in atoms[:20]
+            ),
+        )
+        try:
+            resp = await asyncio.wait_for(
+                provider.text_chat(prompt=user_p, system_prompt=sys_p, contexts=[]),
+                timeout=float(self.conf.get("guard_timeout", 45) or 45),
+            )
+            raw = str(getattr(resp, "completion_text", "") or "")
+        except Exception as e:
+            logger.debug(f"[hlp] 图式判定调用失败: {e!r}")
+            return ""
+        verdict = guard_mod.parse_guard(raw)
+        if not verdict:
+            return ""
+        if not guard_mod.needs_attention(
+            verdict, min_severity=float(self.conf.get("guard_min_severity", 0.5) or 0.5)
+        ):
+            return ""
+        try:
+            await self.store.add_conflict(
+                mode=verdict["mode"],
+                dimension=verdict.get("dimension", ""),
+                conflict=verdict.get("conflict", ""),
+                proposal=verdict.get("proposal", ""),
+                severity=float(verdict.get("severity") or 0),
+                trigger_atoms=[int(a.get("id") or 0) for a in atoms if a.get("id")],
+            )
+            logger.info(
+                f"[hlp] 图式冲突（{verdict.get('dimension')}）："
+                f"{str(verdict.get('conflict'))[:40]}"
+            )
+        except Exception as e:
+            logger.debug(f"[hlp] 记录图式冲突失败: {e!r}")
+        hint = f"这次你确实需要调整对「{verdict.get('dimension')}」的看法：{verdict.get('conflict')}"
+        if verdict.get("proposal"):
+            hint += f"；可能的方向：{verdict['proposal']}"
+        return hint
+
+    async def _self_profile(self) -> dict:
+        """读自我模型（带缓存）。"""
+        now = time.time()
+        cache = getattr(self, "_self_cache", None)
+        if cache and now - float(getattr(self, "_self_cache_ts", 0)) < 300:
+            return cache
+        data: dict = {}
+        if self.store is not None:
+            try:
+                data = await self.store.get_self_profile()
+            except Exception:
+                data = {}
+        if data:
+            self._self_cache = data
+            self._self_cache_ts = now
+        return data or (cache or {})
+
+    # ---------- 人物卡（称呼 / 身份 / 习惯） ----------
+
+    async def _load_person_cards(self, limit: int = 12) -> list[dict]:
+        """从记忆库读人物卡（只读）。没装记忆插件就是空。"""
+        path = str(self.memory_db or "").strip()
+        if not path:
+            return []
+        try:
+            uri = f"file:{path.replace(os.sep, '/')}?mode=ro"
+            async with aiosqlite.connect(uri, uri=True) as db:
+                db.row_factory = aiosqlite.Row
+                cur = await db.execute(
+                    "SELECT * FROM person_cards ORDER BY updated_at DESC LIMIT ?",
+                    (max(1, int(limit)),),
+                )
+                rows = await cur.fetchall()
+        except Exception as e:
+            logger.debug(f"[hlp] 读人物卡失败: {e!r}")
+            return []
+        out: list[dict] = []
+        for r in rows:
+            try:
+                aliases = json.loads(r["aliases"] or "[]")
+            except Exception:
+                aliases = []
+            try:
+                habits = json.loads(r["habits"] or "{}")
+            except Exception:
+                habits = {}
+            out.append(
+                {
+                    "name": str(r["name"] or r["person_key"] or ""),
+                    "aliases": [
+                        str(a.get("text") or "")
+                        for a in aliases
+                        if isinstance(a, dict) and a.get("text")
+                    ],
+                    "relation": str(r["relation"] or ""),
+                    "habits": habits if isinstance(habits, dict) else {},
+                    "notes": str(r["notes"] or ""),
+                }
+            )
+        return out
+
+    @staticmethod
+    def _format_person_cards(cards: list[dict]) -> str:
+        """人物卡压成几行，给归纳人格时看。"""
+        if not cards:
+            return ""
+        lines: list[str] = []
+        for c in cards:
+            name = str(c.get("name") or "").strip()
+            if not name:
+                continue
+            bits = [name]
+            aliases = c.get("aliases") or []
+            if aliases:
+                bits.append("叫法：" + "、".join(aliases[:6]))
+            if c.get("relation"):
+                bits.append(f"身份：{c['relation']}")
+            habits = c.get("habits") or {}
+            if isinstance(habits, dict) and habits:
+                bits.append(
+                    "习惯：" + "；".join(f"{k}：{v}" for k, v in list(habits.items())[:4])
+                )
+            lines.append("- " + "｜".join(bits))
+        return "\n".join(lines)
+
+    # ---------- 内驱 / 外驱（人格的输出） ----------
+
+    def _learning_db(self) -> str:
+        """学习插件的库（只读）。没装就是空。"""
+        try:
+            root = os.path.dirname(os.path.dirname(self.db_path))
+            cand = os.path.join(
+                root, "Humanlike_Learning", "learning.db"
+            )
+            if os.path.exists(cand):
+                return cand
+        except Exception:
+            pass
+        return ""
+
+    async def _load_learnings(self, limit: int = 6) -> list[dict]:
+        path = self._learning_db()
+        if not path:
+            return []
+        try:
+            uri = f"file:{path.replace(os.sep, '/')}?mode=ro"
+            async with aiosqlite.connect(uri, uri=True) as db:
+                db.row_factory = aiosqlite.Row
+                cur = await db.execute(
+                    "SELECT topic, content, opinion, created_at FROM learnings "
+                    "ORDER BY id DESC LIMIT ?",
+                    (max(1, int(limit)),),
+                )
+                return [dict(r) for r in await cur.fetchall()]
+        except Exception as e:
+            logger.debug(f"[hlp] 读学习库失败: {e!r}")
+            return []
+
+    @staticmethod
+    def _format_learnings(rows: list[dict]) -> str:
+        if not rows:
+            return ""
+        lines = []
+        for r in rows:
+            t = str(r.get("topic") or "").strip()
+            o = str(r.get("opinion") or "").strip()
+            if not t:
+                continue
+            lines.append(f"- {t}" + (f"（她的看法：{o[:40]}）" if o else ""))
+        return "\n".join(lines[:6])
+
+    def _persona_text(self, p) -> str:
+        """给模型看的人格摘要（别太长）。"""
+        if p is None:
+            return ""
+        parts: list[str] = []
+        for label, val in (
+            ("自我叙事", getattr(p, "narrative", "")),
+            ("价值观", "、".join(getattr(getattr(p, "adaptations", None), "values", []) or [])),
+            ("目标", "、".join(getattr(getattr(p, "adaptations", None), "goals", []) or [])),
+            ("应对方式", getattr(getattr(p, "adaptations", None), "coping", "")),
+        ):
+            if val:
+                parts.append(f"- {label}：{val}")
+        core = getattr(p, "core", None)
+        if core is not None:
+            for label, attr in (
+                ("底线", "bottom_lines"),
+                ("怕的东西", "fears"),
+                ("存在锚点", "anchors"),
+            ):
+                v = getattr(core, attr, None)
+                if isinstance(v, list) and v:
+                    parts.append(f"- {label}：{'、'.join(str(x) for x in v[:5])}")
+                elif isinstance(v, str) and v:
+                    parts.append(f"- {label}：{v}")
+        t = getattr(p, "traits", None)
+        if t is not None:
+            parts.append(
+                f"- 大五：开放 {t.openness} / 尽责 {t.conscientiousness} / "
+                f"外向 {t.extraversion} / 宜人 {t.agreeableness} / 神经质 {t.neuroticism}"
+            )
+        return "\n".join(parts)
+
+    async def _drives_by_llm(self, p, atoms: list[dict], learnings: list[dict]) -> dict:
+        """让模型推一次驱动力。失败返回 {}（调用方退回规则）。"""
+        provider = self._provider()
+        if provider is None:
+            return {}
+        persona_text = self._persona_text(p)
+        atoms_text = "\n".join(
+            f"- {str(a.get('content') or '')[:80]}" for a in (atoms or [])[:30]
+        )
+        learn_text = "\n".join(
+            f"- {str(x.get('topic') or '')[:60]}" for x in (learnings or [])[:6]
+        )
+        sys_p, user_p = drives_mod.build_drives_prompt(
+            persona_text=persona_text,
+            atoms_text=atoms_text,
+            learnings_text=learn_text,
+            bot_name=str(self.conf.get("bot_name") or ""),
+        )
+        try:
+            resp = await asyncio.wait_for(
+                provider.text_chat(prompt=user_p, system_prompt=sys_p, contexts=[]),
+                timeout=float(self.conf.get("drives_timeout", 40) or 40),
+            )
+            raw = str(getattr(resp, "completion_text", "") or "")
+        except Exception as e:
+            logger.debug(f"[hlp] 模型推驱动力失败: {e!r}")
+            return {}
+        data = drives_mod.parse_drives(raw)
+        if not data:
+            logger.debug(f"[hlp] 驱动力解析失败: {raw[:100]}")
+        return data
+
+    async def _update_drives(self) -> dict:
+        """重算内驱/外驱：先用模型推，推不出来退回规则。"""
+        if self.store is None:
+            return {}
+        if not bool(self.conf.get("drives_enabled", True)):
+            return {}
+        try:
+            atoms = await self._load_atoms(int(self.conf.get("drive_source_atoms", 60) or 60))
+        except Exception:
+            atoms = []
+        try:
+            learnings = await self._load_learnings(8)
+        except Exception:
+            learnings = []
+        p = self.current
+        if p is None and self.store is not None:
+            p = await self.store.latest()
+            self.current = p
+        data: dict = {}
+        if bool(self.conf.get("drives_use_llm", True)):
+            data = await self._drives_by_llm(p, atoms, learnings)
+        if not data:
+            try:
+                data = drives_mod.compute_drives(
+                    p, recent_atoms=atoms, learnings=learnings
+                )
+                data["by"] = "rule"
+            except Exception as e:
+                logger.debug(f"[hlp] 规则推驱动力失败: {e!r}")
+                return {}
+        try:
+            await self.store.set_drives(data)
+            self._drives_cache = data
+            try:
+                await self._auto_tune_params(data)
+            except Exception:
+                pass
+            tops = drives_mod.top_wants(data, 3)
+            if tops:
+                logger.info(
+                    f"[hlp] 驱动力更新（{data.get('by', '?')}）: "
+                    + "；".join(f"{t['name']}({t['weight']:.2f})" for t in tops)
+                )
+            return data
+        except Exception as e:
+            logger.debug(f"[hlp] 存驱动力失败: {e!r}")
+            return {}
+
+    async def _drives(self) -> dict:
+        """读缓存；没有就现算一次（10 分钟缓存）。"""
+        now = time.time()
+        cache = getattr(self, "_drives_cache", None)
+        if cache and now - float(cache.get("updated_at") or 0) < 600:
+            return cache
+        if self.store is not None:
+            try:
+                data = await self.store.get_drives()
+                if data:
+                    self._drives_cache = data
+                    return data
+            except Exception:
+                pass
+        return await self._update_drives()
 
     # ---------- 动态层：心情 / 表达风格 / 情境 / 主动权 ----------
 
@@ -541,6 +1073,7 @@ class HumanLikePersonality(Star):
                 await self._update_adapt()
                 await self._scan_events()
                 await self._maybe_promote_shadow()
+                await self._update_drives()
             except asyncio.CancelledError:
                 raise
             except Exception as e:
@@ -595,6 +1128,42 @@ class HumanLikePersonality(Star):
         except Exception as e:
             logger.debug(f"[hlp] 同框接线失败: {e!r}")
         people_text = self._format_people(people)
+        # 人物卡：她自己记下的称呼（外号/爱称）、身份、习惯
+        try:
+            cards_text = self._format_person_cards(await self._load_person_cards())
+            if cards_text:
+                people_text = (
+                    (people_text + "\n\n她记下的称呼与习惯：\n" + cards_text)
+                    if people_text
+                    else "她记下的称呼与习惯：\n" + cards_text
+                )
+        except Exception as e:
+            logger.debug(f"[hlp] 人物卡并入失败: {e!r}")
+
+        # 她最近自己学的（来自学习插件；没装就是空）
+        learnings_text = self._format_learnings(await self._load_learnings())
+
+        # 上一次改过的地方：这次要检查站不站得住
+        growth_text = ""
+        try:
+            events = await self.store.growth_events(days=30, limit=5)
+            if events:
+                lines = []
+                for e in events:
+                    refl = str(e.get("reflection") or "").strip()
+                    if refl:
+                        lines.append(f"- 第 {e.get('resolved_version')} 版：{refl}")
+                growth_text = "\n".join(lines)
+                await self.store.touch_growth([int(e.get("id") or 0) for e in events])
+        except Exception as e:
+            logger.debug(f"[hlp] 读成长事件失败: {e!r}")
+
+        # 认知自洽：先判这批新经历是同化还是顺应
+        guard_hint = ""
+        try:
+            guard_hint = await self._check_schema(atoms, prev)
+        except Exception as e:
+            logger.debug(f"[hlp] 图式守卫失败: {e!r}")
 
         provider = self._provider()
         p = await synthesize(
@@ -607,6 +1176,9 @@ class HumanLikePersonality(Star):
             new_atoms=new_atoms,
             people_text=people_text,
             bot_name=str(self.conf.get("bot_name") or "").strip(),
+            learnings_text=learnings_text,
+            guard_hint=guard_hint,
+            growth_text=growth_text,
         )
         if p is None:
             logger.warning("[hlp] 模型没给出有效人格，保留旧版")
@@ -688,6 +1260,18 @@ class HumanLikePersonality(Star):
             self.current = await self.store.latest()
         await self.store.set_state("last_total_atoms", str(total))
         await self.store.set_state("last_evolve_at", str(time.time()))
+        # 这一次演化把这批冲突消化掉了
+        try:
+            n = await self.store.resolve_conflicts(version)
+            if n:
+                logger.info(f"[hlp] 消化了 {n} 条图式冲突（第 {version} 版）")
+        except Exception as e:
+            logger.debug(f"[hlp] 解决图式冲突失败: {e!r}")
+        # 自我模型：把「我是谁」同步成三插件共用的那份
+        try:
+            await self._update_self_profile(version)
+        except Exception as e:
+            logger.debug(f"[hlp] 写自我模型失败: {e!r}")
         logger.info(
             f"[hlp] 人格更新到第 {version} 版（叙事相似度 {drift:.2f}）"
         )
@@ -1372,6 +1956,22 @@ class HumanLikePersonality(Star):
             return None
 
     # ---------- 工具 ----------
+
+    @filter.llm_tool(name="my_drives")
+    async def my_drives(self, event: AstrMessageEvent):
+        '''看看自己现在被什么推着（内驱/外驱）。主人问「你最近想干嘛」「你在意什么」时用。'''
+        data = await self._drives()
+        if not data:
+            return "现在没什么特别想做的。"
+        lines = []
+        for scope, label in (("internal", "内驱"), ("external", "外驱")):
+            for d in (data.get(scope) or [])[:3]:
+                lines.append(
+                    f"{label}·{d.get('name')}（{float(d.get('weight') or 0):.2f}）："
+                    f"{d.get('reason') or ''}"
+                    + (f"→ 想弄明白：{d.get('wants')}" if d.get("wants") else "")
+                )
+        return "我现在被这些推着：\n" + "\n".join(lines) if lines else "暂时没有。"
 
     @filter.llm_tool(name="who_am_i")
     async def who_am_i(self, event: AstrMessageEvent):

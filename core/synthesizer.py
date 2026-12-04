@@ -70,6 +70,9 @@ def build_prompt(
     new_atoms: int,
     people_text: str = "",
     bot_name: str = "",
+    learnings_text: str = "",
+    guard_hint: str = "",
+    growth_text: str = "",
 ) -> str:
     """拼归纳人格的提示词。"""
     cur_block = "（还没有人格画像，这是第一次归纳）"
@@ -111,6 +114,15 @@ def build_prompt(
 
 # 她认识的人（人库里「我」对每个人的底色）
 {people_text or "（没读到人库）"}
+
+# 她最近自己在学的东西（她自己想弄明白的，学完带自己的看法）
+{learnings_text or "（最近没学什么）"}
+
+# 认知自洽提示（她最近在调整什么看法）
+{guard_hint or "（这次没有需要特别调整的图式冲突）"}
+
+# 她最近改过的地方（上一次演化消化掉的冲突；这次要检查它站不站得住）
+{growth_text or "（还没有改过什么）"}
 
 # 她最近的记忆（按重要性取的前若干条）
 {atoms_text}
@@ -549,6 +561,9 @@ async def synthesize(
     new_atoms: int,
     people_text: str = "",
     bot_name: str = "",
+    learnings_text: str = "",
+    guard_hint: str = "",
+    growth_text: str = "",
 ) -> Personality | None:
     """调模型归纳一次人格。失败返回 None（调用方保留旧版）。"""
     if provider is None:
@@ -561,6 +576,9 @@ async def synthesize(
         new_atoms=new_atoms,
         people_text=people_text,
         bot_name=bot_name,
+        learnings_text=learnings_text,
+        guard_hint=guard_hint,
+        growth_text=growth_text,
     )
     try:
         resp = await provider.text_chat(prompt=prompt, contexts=[])

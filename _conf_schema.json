@@ -7,7 +7,7 @@
   },
   "memory_db_path": {
     "description": "human-like memory 的记忆库路径",
-    "hint": "留空会自动找 data/plugin_data/astrbot_plugin_human_like_memory/memory.db",
+    "hint": "留空会自动找 data/plugin_data/Humanlike_Memory/memory.db",
     "type": "string",
     "default": ""
   },
@@ -85,7 +85,7 @@
   },
   "bot_name": {
     "description": "机器人名字",
-    "hint": "人格归纳、初始评价里用到的名字；留空用「她」",
+    "hint": "人格归纳、初始评价里用到的名字；留空则用「她」占位",
     "type": "string",
     "default": ""
   },
@@ -202,5 +202,71 @@
     "hint": "会作为「你能做的事」注入人格块；写她有什么工具能用（比如 future_task 定时任务）",
     "type": "string",
     "default": "你能用 future_task 工具给自己排定时任务：想定期做的事（整理记忆、提醒主人喝水、主动汇报进度）或某天要提醒谁，自己建就行，不用等主人开口。任务到点会自己执行。"
+  },
+  "drives_enabled": {
+    "description": "内驱 / 外驱",
+    "hint": "把人格压成两股劲：内驱（自己想怎样）、外驱（外面要求怎样）。学习插件会按这两股劲挑题目",
+    "type": "bool",
+    "default": true
+  },
+  "drives_inject": {
+    "description": "把驱动力注入上下文",
+    "hint": "对话时带一句「你现在被什么推着」，影响她主动想做什么",
+    "type": "bool",
+    "default": true
+  },
+  "drives_inject_chars": {
+    "description": "驱动力注入字数上限",
+    "hint": "默认 160",
+    "type": "int",
+    "default": 160
+  },
+  "drive_source_atoms": {
+    "description": "算驱动力用多少条记忆",
+    "hint": "默认 60 条，按重要性取",
+    "type": "int",
+    "default": 60
+  },
+  "drives_use_llm": {
+    "description": "驱动力用模型推",
+    "hint": "开：每次演化后用模型推一遍内驱/外驱（更准，但多一次调用）；关：走规则。模型推不出来会自动退回规则",
+    "type": "bool",
+    "default": true
+  },
+  "drives_timeout": {
+    "description": "推驱动力超时（秒）",
+    "hint": "默认 40，超时退回规则",
+    "type": "int",
+    "default": 40
+  },
+  "self_inject_enabled": {
+    "description": "统一「我」的开头",
+    "hint": "开：人格注入最前面加一行「【我】我是…」，记忆/学习插件也用同一份自我模型",
+    "type": "bool",
+    "default": true
+  },
+  "self_aliases": {
+    "description": "我的别的叫法",
+    "hint": "逗号分隔，比如别名、铃宝；用于自我模型（别人怎么喊我）",
+    "type": "string",
+    "default": ""
+  },
+  "auto_tune_enabled": {
+    "description": "按驱动力调别的插件参数",
+    "hint": "开：怕被忘 → 调慢记忆遗忘；好奇重 → 调高学习欲望（写入共享参数库）",
+    "type": "bool",
+    "default": true
+  },
+  "guard_timeout": {
+    "description": "图式判定超时（秒）",
+    "hint": "默认 45；超时就不判，演化照常",
+    "type": "int",
+    "default": 45
+  },
+  "guard_min_severity": {
+    "description": "冲突多硬才记下来",
+    "hint": "默认 0.5；低于这个只当同化处理",
+    "type": "float",
+    "default": 0.5
   }
 }

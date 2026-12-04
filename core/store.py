@@ -91,6 +91,43 @@ CREATE TABLE IF NOT EXISTS mood_history (
     arousal REAL DEFAULT 0,
     label   TEXT DEFAULT ''
 );
+
+-- 内驱 / 外驱：人格往外推的东西（单行，存 JSON）
+CREATE TABLE IF NOT EXISTS drive_state (
+    id         INTEGER PRIMARY KEY CHECK (id = 1),
+    data       TEXT DEFAULT '{}',
+    updated_at REAL DEFAULT 0
+);
+
+-- 自我模型：三个插件共用的「我」是谁（单行）
+CREATE TABLE IF NOT EXISTS self_profile (
+    id         INTEGER PRIMARY KEY CHECK (id = 1),
+    version    INTEGER DEFAULT 0,
+    name       TEXT DEFAULT '',
+    aliases    TEXT DEFAULT '[]',
+    identity   TEXT DEFAULT '',
+    style      TEXT DEFAULT '',
+    boundaries TEXT DEFAULT '[]',
+    stage      TEXT DEFAULT '',
+    continuity REAL DEFAULT 0,
+    updated_at REAL DEFAULT 0
+);
+
+-- 图式冲突：同化还是顺应，改了什么，什么时候解决的
+CREATE TABLE IF NOT EXISTS schema_conflicts (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at      REAL NOT NULL,
+    mode            TEXT DEFAULT 'assimilate',
+    dimension       TEXT DEFAULT '',
+    conflict        TEXT DEFAULT '',
+    proposal        TEXT DEFAULT '',
+    severity        REAL DEFAULT 0,
+    trigger_atoms   TEXT DEFAULT '[]',
+    resolved_version INTEGER DEFAULT 0,
+    resolved_at     REAL DEFAULT 0,
+    reflection      TEXT DEFAULT '',
+    last_seen_at    REAL DEFAULT 0
+);
 """
 
 
@@ -124,6 +161,26 @@ class PersonalityStore:
                 await db.execute(
                     "ALTER TABLE personality_events ADD COLUMN trigger_atom_ids TEXT DEFAULT '[]'"
                 )
+            # schema_conflicts 补 reflection / last_seen_at（3.10 → 3.11）
+            cur = await db.execute("PRAGMA table_info(schema_conflicts)")
+            sc_cols = {row[1] for row in await cur.fetchall()}
+            for _col, _decl in {
+                "reflection": "TEXT DEFAULT ''",
+                "last_seen_at": "REAL DEFAULT 0",
+            }.items():
+                if _col not in sc_cols:
+                    await db.execute(
+                        f"ALTER TABLE schema_conflicts ADD COLUMN {_col} {_decl}"
+                    )
+            # self_profile 补 stage / continuity（3.9 → 3.10）
+            cur = await db.execute("PRAGMA table_info(self_profile)")
+            sp_cols = {row[1] for row in await cur.fetchall()}
+            for _col, _decl in {
+                "stage": "TEXT DEFAULT ''",
+                "continuity": "REAL DEFAULT 0",
+            }.items():
+                if _col not in sp_cols:
+                    await db.execute(f"ALTER TABLE self_profile ADD COLUMN {_col} {_decl}")
             # person_ratings 补 name 列（3.0.0 第一版没有）
             cur = await db.execute("PRAGMA table_info(person_ratings)")
             pr_cols = {row[1] for row in await cur.fetchall()}
@@ -369,6 +426,8 @@ class PersonalityStore:
             return {
                 "snapshots": await one("SELECT COUNT(*) FROM personality_snapshots"),
                 "events": await one("SELECT COUNT(*) FROM personality_events"),
+                "ratings": await one("SELECT COUNT(*) FROM person_ratings"),
+                "moods": await one("SELECT COUNT(*) FROM mood_history"),
             }
 
     # ---------- 评价体系（好感 + 态度） ----------
@@ -572,6 +631,187 @@ class PersonalityStore:
         p.reason = str(g("reason") or "")
         p.changed_by = str(g("changed_by") or "")
         return p
+
+    # ---------- 自我模型（三个插件共用的「我」） ----------
+
+    async def set_self_profile(self, data: dict) -> None:
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.execute(
+                "INSERT INTO self_profile(id, version, name, aliases, identity, style, "
+                "boundaries, stage, continuity, updated_at) "
+                "VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(id) DO UPDATE SET version=excluded.version, "
+                "name=excluded.name, aliases=excluded.aliases, identity=excluded.identity, "
+                "style=excluded.style, boundaries=excluded.boundaries, "
+                "stage=excluded.stage, continuity=excluded.continuity, "
+                "updated_at=excluded.updated_at",
+                (
+                    int(data.get("version") or 0),
+                    str(data.get("name") or "")[:40],
+                    json.dumps(list(data.get("aliases") or []), ensure_ascii=False),
+                    str(data.get("identity") or "")[:300],
+                    str(data.get("style") or "")[:200],
+                    json.dumps(list(data.get("boundaries") or []), ensure_ascii=False),
+                    str(data.get("stage") or "")[:20],
+                    float(data.get("continuity") or 0),
+                    time.time(),
+                ),
+            )
+            await db.commit()
+
+    async def get_self_profile(self) -> dict:
+        async with aiosqlite.connect(self.db_path) as db:
+            db.row_factory = aiosqlite.Row
+            cur = await db.execute("SELECT * FROM self_profile WHERE id = 1")
+            row = await cur.fetchone()
+        if row is None:
+            return {}
+        try:
+            aliases = json.loads(row["aliases"] or "[]")
+        except Exception:
+            aliases = []
+        try:
+            boundaries = json.loads(row["boundaries"] or "[]")
+        except Exception:
+            boundaries = []
+        return {
+            "version": int(row["version"] or 0),
+            "name": row["name"] or "",
+            "aliases": [str(x) for x in aliases if str(x).strip()],
+            "identity": row["identity"] or "",
+            "style": row["style"] or "",
+            "boundaries": [str(x) for x in boundaries if str(x).strip()],
+            "stage": str(row["stage"] or "") if "stage" in row.keys() else "",
+            "continuity": float(row["continuity"] or 0) if "continuity" in row.keys() else 0.0,
+            "updated_at": float(row["updated_at"] or 0),
+        }
+
+    # ---------- 图式冲突（同化 / 顺应） ----------
+
+    async def add_conflict(
+        self,
+        *,
+        mode: str,
+        dimension: str = "",
+        conflict: str = "",
+        proposal: str = "",
+        severity: float = 0.0,
+        trigger_atoms: list | None = None,
+    ) -> int:
+        async with aiosqlite.connect(self.db_path) as db:
+            cur = await db.execute(
+                "INSERT INTO schema_conflicts(created_at, mode, dimension, conflict, "
+                "proposal, severity, trigger_atoms) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (
+                    time.time(),
+                    str(mode or "assimilate")[:16],
+                    str(dimension or "")[:20],
+                    str(conflict or "")[:300],
+                    str(proposal or "")[:300],
+                    float(severity or 0),
+                    json.dumps(list(trigger_atoms or [])[:20], ensure_ascii=False),
+                ),
+            )
+            await db.commit()
+            return int(cur.lastrowid or 0)
+
+    async def unresolved_conflicts(self, limit: int = 5) -> list[dict]:
+        async with aiosqlite.connect(self.db_path) as db:
+            db.row_factory = aiosqlite.Row
+            cur = await db.execute(
+                "SELECT * FROM schema_conflicts WHERE resolved_version = 0 "
+                "ORDER BY severity DESC, id DESC LIMIT ?",
+                (max(1, int(limit)),),
+            )
+            return [dict(r) for r in await cur.fetchall()]
+
+    async def resolve_conflicts(self, version: int) -> int:
+        """演化消化掉冲突时：标版本、写一句「我改了什么」。"""
+        now = time.time()
+        async with aiosqlite.connect(self.db_path) as db:
+            db.row_factory = aiosqlite.Row
+            cur = await db.execute(
+                "SELECT * FROM schema_conflicts WHERE resolved_version = 0"
+            )
+            rows = await cur.fetchall()
+            n = 0
+            for r in rows:
+                conflict = str(r["conflict"] or "").strip()
+                proposal = str(r["proposal"] or "").strip()
+                dim = str(r["dimension"] or "").strip()
+                if proposal:
+                    refl = f"因为「{conflict}」，我把「{dim or '看法'}」改成了：{proposal}"
+                elif conflict:
+                    refl = f"因为「{conflict}」，我调整了对「{dim or '看法'}」的看法"
+                else:
+                    refl = ""
+                await db.execute(
+                    "UPDATE schema_conflicts SET resolved_version = ?, resolved_at = ?, "
+                    "reflection = ? WHERE id = ?",
+                    (int(version), now, refl[:300], int(r["id"])),
+                )
+                n += 1
+            await db.commit()
+            return n
+
+    async def growth_events(self, *, days: float = 30.0, limit: int = 10) -> list[dict]:
+        """最近的成长事件：因为什么、改了什么。"""
+        since = time.time() - max(1.0, float(days)) * 86400.0
+        async with aiosqlite.connect(self.db_path) as db:
+            db.row_factory = aiosqlite.Row
+            cur = await db.execute(
+                "SELECT * FROM schema_conflicts WHERE resolved_version > 0 "
+                "AND resolved_at >= ? ORDER BY resolved_at DESC LIMIT ?",
+                (since, max(1, int(limit))),
+            )
+            return [dict(r) for r in await cur.fetchall()]
+
+    async def touch_growth(self, ids: list[int]) -> None:
+        ids = [int(x) for x in (ids or []) if x]
+        if not ids:
+            return
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.executemany(
+                "UPDATE schema_conflicts SET last_seen_at = ? WHERE id = ?",
+                [(time.time(), i) for i in ids],
+            )
+            await db.commit()
+
+    async def recent_conflicts(self, limit: int = 10) -> list[dict]:
+        async with aiosqlite.connect(self.db_path) as db:
+            db.row_factory = aiosqlite.Row
+            cur = await db.execute(
+                "SELECT * FROM schema_conflicts ORDER BY id DESC LIMIT ?",
+                (max(1, int(limit)),),
+            )
+            return [dict(r) for r in await cur.fetchall()]
+
+    # ---------- 内驱 / 外驱 ----------
+
+    async def set_drives(self, data: dict) -> None:
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.execute(
+                "INSERT INTO drive_state(id, data, updated_at) VALUES (1, ?, ?) "
+                "ON CONFLICT(id) DO UPDATE SET data = excluded.data, "
+                "updated_at = excluded.updated_at",
+                (json.dumps(data or {}, ensure_ascii=False), time.time()),
+            )
+            await db.commit()
+
+    async def get_drives(self) -> dict:
+        async with aiosqlite.connect(self.db_path) as db:
+            db.row_factory = aiosqlite.Row
+            cur = await db.execute("SELECT data, updated_at FROM drive_state WHERE id = 1")
+            row = await cur.fetchone()
+            if row is None:
+                return {}
+            try:
+                data = json.loads(row["data"] or "{}")
+            except Exception:
+                return {}
+            if isinstance(data, dict):
+                data.setdefault("updated_at", float(row["updated_at"] or 0))
+            return data if isinstance(data, dict) else {}
 
 
 __all__ = ["PersonalityStore"]

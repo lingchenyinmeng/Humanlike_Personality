@@ -1,0 +1,71 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Humanlike_Personality</title>
+  <link rel="stylesheet" href="./style.css" />
+  <script>
+    /* AstrBot 的页面桥接 SDK 需要自己引：从 URL 的 /_t/<token> 取 asset_token */
+    (function () {
+      var m = (location.pathname || "").match(/\/_t\/([^\/]+)/);
+      var token = m ? m[1] : "";
+      var s = document.createElement("script");
+      s.src = "/api/v1/plugins/page-bridge-sdk.js?asset_token=" + encodeURIComponent(token);
+      s.async = false;
+      document.head.appendChild(s);
+    })();
+  </script>
+</head>
+<body>
+  <div class="wrap">
+    <header class="top">
+      <div class="title">
+        <h1>人格</h1>
+        <span class="sub" id="verHint">加载中…</span>
+      </div>
+      <button class="ghost" id="refreshBtn">刷新</button>
+    </header>
+
+    <section class="stats" id="stats"></section>
+
+    <div class="panels">
+      <section class="card-block">
+        <h2>驱动力</h2>
+        <div class="drive-cols">
+          <div>
+            <div class="drive-head">内驱 <span class="muted">自己想怎样</span></div>
+            <div id="internalList" class="drive-list"></div>
+          </div>
+          <div>
+            <div class="drive-head">外驱 <span class="muted">外面要求怎样</span></div>
+            <div id="externalList" class="drive-list"></div>
+          </div>
+        </div>
+        <div class="act-bar">
+          <button class="primary" id="refreshDrives">重新推一次</button>
+          <span class="muted" id="driveHint"></span>
+        </div>
+      </section>
+
+      <section class="card-block">
+        <h2>人格画像</h2>
+        <div id="personaBox" class="persona"></div>
+      </section>
+
+      <section class="card-block">
+        <h2>对每个人的评价</h2>
+        <div id="ratingsBox" class="ratings"></div>
+      </section>
+
+      <section class="card-block">
+        <h2>演化历史</h2>
+        <div id="historyBox" class="history"></div>
+      </section>
+    </div>
+
+    <footer class="foot"><span id="footHint">加载中…</span></footer>
+  </div>
+  <script src="./app.js"></script>
+</body>
+</html>
