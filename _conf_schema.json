@@ -29,6 +29,12 @@
     "type": "int",
     "default": 24
   },
+  "evolve_fail_cooldown_minutes": {
+    "description": "演化失败后隔多久再重试",
+    "hint": "失败后先等这么久，避免每轮都重调模型；默认 60 分钟",
+    "type": "int",
+    "default": 60
+  },
   "source_atoms": {
     "description": "归纳人格时读多少条最重要的记忆",
     "hint": "读太多会慢且贵，读太少人格不稳。默认 120 条。",
@@ -418,5 +424,17 @@
     "hint": "开：屏幕上看到视频/游戏/会议就不打扰；关：不管他在干什么",
     "type": "bool",
     "default": true
+  },
+  "snapshot_keep": {
+    "description": "保留多少版人格快照",
+    "hint": "始终保留 v1（首次生成）+ 最近 N 版；0 = 不自动清理。默认 30",
+    "type": "int",
+    "default": 30
+  },
+  "drives_refresh_minutes": {
+    "description": "驱动力最短刷新间隔（分钟）",
+    "hint": "有新记忆才会重算，且两次之间至少隔这么久；默认 120 分钟。0 视为 1",
+    "type": "int",
+    "default": 120
   }
 }

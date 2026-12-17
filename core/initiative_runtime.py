@@ -312,7 +312,7 @@ class InitiativeRunner:
             probability=self._float("initiative_probability", 0.5),
         )
         if not ok:
-            logger.debug(f"[hlp] 主动发言跳过：{why}")
+            logger.info(f"[hlp] 主动发言跳过：{why}")
             return
 
         provider = self.p._provider()
@@ -336,7 +336,7 @@ class InitiativeRunner:
             and core.is_busy_screen(screen)
             and motive.get("key") not in ("task_done", "miss")
         ):
-            logger.debug(f"[hlp] 他在忙（{screen[:30]}），不打扰")
+            logger.info(f"[hlp] 他在忙（{screen[:30]}），不打扰")
             return
 
         try:
@@ -372,7 +372,7 @@ class InitiativeRunner:
 
         decision = core.parse_decision(raw)
         if decision["action"] != "speak":
-            logger.debug(f"[hlp] 这次不说：{decision.get('reason')}")
+            logger.info(f"[hlp] 这次不说：{decision.get('reason')}")
             return
 
         msg = self._deslop(decision["message"])

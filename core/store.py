@@ -249,10 +249,38 @@ class PersonalityStore:
                 ),
             )
             await db.commit()
-        # 记录和上一版的差异
+        # 记录和上一版的差异（和快照同一次连接；失败也不影响快照本身）
         if prev is not None:
-            await self._record_diff(prev, p, trigger_atom_ids or [])
+            try:
+                await self._record_diff(prev, p, trigger_atom_ids or [])
+            except Exception as e:
+                if logger is not None:
+                    logger.warning(f"[hlp] 记录演化明细失败（快照已保存）: {e!r}")
         return version
+
+    async def prune_snapshots(self, keep: int = 30) -> int:
+        """只保留 v1 + 最近 keep 版快照，连同它们的旧事件一起清掉。"""
+        try:
+            keep = int(keep or 0)
+        except (TypeError, ValueError):
+            return 0
+        if keep <= 0:
+            return 0
+        async with aiosqlite.connect(self.db_path) as db:
+            cur = await db.execute(
+                "DELETE FROM personality_snapshots "
+                "WHERE version != 1 AND version NOT IN ("
+                "SELECT version FROM personality_snapshots "
+                "ORDER BY version DESC LIMIT ?)",
+                (keep,),
+            )
+            n = cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
+            await db.execute(
+                "DELETE FROM personality_events WHERE version NOT IN "
+                "(SELECT version FROM personality_snapshots)"
+            )
+            await db.commit()
+        return int(n)
 
     async def _record_diff(
         self, old: Personality, new: Personality, trigger_ids: list[int] | None = None
@@ -340,6 +368,12 @@ class PersonalityStore:
                          old.voice.sentence_style, new.voice.sentence_style, "", now))
         if not rows:
             return
+        # 6 元组 → 7 列：reason 填本次演化的原因，再补 trigger_atom_ids
+        reason_txt = str(new.reason or "")
+        rows = [
+            (r[0], r[1], r[2], r[3], r[4] or reason_txt, _trig, r[5])
+            for r in rows
+        ]
         async with aiosqlite.connect(self.db_path) as db:
             await db.executemany(
                 "INSERT INTO personality_events(version, dimension, old_value, "

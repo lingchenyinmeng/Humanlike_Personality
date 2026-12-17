@@ -47,7 +47,7 @@ PLUGIN_NAME = "Humanlike_Personality"
 MEMORY_PLUGIN = "Humanlike_Memory"
 
 
-@register(PLUGIN_NAME, "噩壤", "人格不是写死的提示词，是从记忆里长出来的", "3.17.1")
+@register(PLUGIN_NAME, "噩壤", "人格不是写死的提示词，是从记忆里长出来的", "3.17.5")
 class HumanLikePersonality(Star):
     def __init__(self, context: Context, config: dict | None = None) -> None:
         super().__init__(context)
@@ -60,6 +60,8 @@ class HumanLikePersonality(Star):
         self._eff_params: dict = {}
         self._params_ts = 0.0
         self._evolve_lock = asyncio.Lock()
+        # 本实例起的后台任务（演化循环 / 主动发言循环 / 首次演化）
+        self._bg_tasks: list = []
         self._last_check = 0.0
         # 昵称 → QQ，评价统一键到 QQ，避免同一个人两套评价
         self._name_qq_map: dict[str, str] = {}
@@ -74,10 +76,12 @@ class HumanLikePersonality(Star):
     # ---------- 初始化 ----------
 
     async def initialize(self) -> None:
+        await self._reap_old_tasks()
         data_dir = self._plugin_data_dir()
         os.makedirs(data_dir, exist_ok=True)
         self.store = PersonalityStore(os.path.join(data_dir, "personality.db"))
         await self.store.initialize()
+        await self._prune_snapshots()
         # 面板 API（页面在 views/dashboard/）
         try:
             from .core.page_api import PageApi
@@ -102,12 +106,12 @@ class HumanLikePersonality(Star):
         )
         # 首次启动如果没人格，后台先归纳一版
         if self.current is None and self.memory_db:
-            asyncio.create_task(self._safe_evolve("首次生成"))
+            self._spawn(self._safe_evolve("首次生成"))
         # 后台循环（演化 + 评价更新 + 漂移）放 initialize 里起：
         # on_astrbot_loaded 只在整机启动时触发，插件 reload 不会重发，
         # 放这里保证 reload 后循环照样跑。
         self._loop_started = True
-        asyncio.create_task(self._evolve_loop())
+        self._spawn(self._evolve_loop())
         logger.info("[hlp] 后台循环已启动（演化 + 评价 + 漂移）")
 
         # 主动发言（原 Humanlike_Initiative，并进来了）
@@ -116,7 +120,7 @@ class HumanLikePersonality(Star):
 
             self.initiative = InitiativeRunner(self)
             if self.initiative.enabled:
-                asyncio.create_task(self.initiative.loop())
+                self._spawn(self.initiative.loop())
                 logger.info(
                     f"[hlp] 主动发言已启动：每 "
                     f"{self.initiative._int('initiative_check_minutes', 10)} 分钟看一次"
@@ -125,6 +129,59 @@ class HumanLikePersonality(Star):
                 logger.info("[hlp] 主动发言关闭（initiative_enabled=false）")
         except Exception as e:
             logger.warning(f"[hlp] 主动发言启动失败: {e!r}")
+
+    def _spawn(self, coro):
+        """起后台任务并记下来，reload/卸载时能一起取消。"""
+        task = asyncio.create_task(coro)
+        if not hasattr(self, "_bg_tasks"):
+            self._bg_tasks = []
+        self._bg_tasks.append(task)
+        return task
+
+    async def _reap_old_tasks(self) -> None:
+        """清掉上一次 reload 遗留的本插件后台任务。
+
+        AstrBot 的 reload 只有在插件实现了 terminate() 时才能清掉旧任务。
+        历史版本没有 terminate，旧循环会一直活着（重复调模型、重复演化）。
+        这里按协程源文件路径识别并取消它们。
+        """
+        here = os.path.dirname(os.path.abspath(__file__))
+        me = asyncio.current_task()
+        killed = 0
+        for task in asyncio.all_tasks():
+            if task is me or task.done():
+                continue
+            coro = task.get_coro()
+            code = getattr(coro, "cr_code", None)
+            filename = str(getattr(code, "co_filename", "") or "")
+            if not filename:
+                continue
+            try:
+                if os.path.commonpath([os.path.abspath(filename), here]) != here:
+                    continue
+            except ValueError:
+                continue
+            task.cancel()
+            killed += 1
+        if killed:
+            logger.info(f"[hlp] 清理了 {killed} 个上次重载遗留的后台任务")
+            await asyncio.sleep(0)
+
+    async def terminate(self) -> None:
+        """插件被卸载/重载时停掉自己的后台循环与主动发言循环。"""
+        tasks = [t for t in (getattr(self, "_bg_tasks", []) or []) if t and not t.done()]
+        for task in tasks:
+            task.cancel()
+        for task in tasks:
+            try:
+                await asyncio.wait_for(task, timeout=2.0)
+            except (asyncio.CancelledError, asyncio.TimeoutError):
+                pass
+            except Exception:
+                pass
+        self._bg_tasks = []
+        if tasks:
+            logger.info("[hlp] 后台任务已停")
 
     def _plugin_data_dir(self) -> str:
         """自己的插件数据目录。
@@ -1057,6 +1114,13 @@ class HumanLikePersonality(Star):
             await self.store.set_drives(data)
             self._drives_cache = data
             try:
+                await self.store.set_state("drives_updated_at", str(time.time()))
+                await self.store.set_state(
+                    "drives_total_atoms", str(await self._count_atoms())
+                )
+            except Exception:
+                pass
+            try:
                 await self._auto_tune_params(data)
             except Exception:
                 pass
@@ -1070,6 +1134,24 @@ class HumanLikePersonality(Star):
         except Exception as e:
             logger.debug(f"[hlp] 存驱动力失败: {e!r}")
             return {}
+
+    async def _maybe_update_drives(self) -> dict:
+        """定时循环用：没有新记忆就不重算；有新记忆也至少隔 N 分钟。"""
+        if self.store is None or not bool(self.conf.get("drives_enabled", True)):
+            return {}
+        try:
+            total = await self._count_atoms()
+            last_total = int(await self.store.get_state("drives_total_atoms", "0") or 0)
+            last_at = float(await self.store.get_state("drives_updated_at", "0") or 0)
+            wait = max(1, int(self.conf.get("drives_refresh_minutes", 120) or 120)) * 60
+            if last_at:
+                if total <= last_total:
+                    return {}
+                if (time.time() - last_at) < wait:
+                    return {}
+        except Exception as e:
+            logger.debug(f"[hlp] 判断驱动力刷新失败: {e!r}")
+        return await self._update_drives()
 
     async def _drives(self) -> dict:
         """读缓存；没有就现算一次（10 分钟缓存）。"""
@@ -1324,7 +1406,7 @@ class HumanLikePersonality(Star):
         if getattr(self, "_loop_started", False):
             return
         self._loop_started = True
-        asyncio.create_task(self._evolve_loop())
+        self._spawn(self._evolve_loop())
 
     async def _evolve_loop(self) -> None:
         await asyncio.sleep(60)  # 启动后等一分钟，别和别的插件抢
@@ -1338,7 +1420,7 @@ class HumanLikePersonality(Star):
                 await self._update_adapt()
                 await self._scan_events()
                 await self._maybe_promote_shadow()
-                await self._update_drives()
+                await self._maybe_update_drives()
                 await self._maybe_sync_persona()
             except asyncio.CancelledError:
                 raise
@@ -1348,11 +1430,33 @@ class HumanLikePersonality(Star):
 
     # ---------- 演化 ----------
 
+    async def _prune_snapshots(self) -> None:
+        """按 snapshot_keep 保留 v1 + 最近 N 版。"""
+        try:
+            keep = int(self.conf.get("snapshot_keep", 30) or 0)
+            if keep > 0 and self.store is not None:
+                await self.store.prune_snapshots(keep)
+        except Exception as e:
+            logger.debug(f"[hlp] 清理旧快照失败: {e!r}")
+
     async def _safe_evolve(self, reason: str = "自动演化") -> int | None:
         try:
             async with self._evolve_lock:
-                return await self._evolve(reason=reason)
+                version = await self._evolve(reason=reason)
+            if version:
+                try:
+                    if self.store is not None:
+                        await self.store.set_state("last_evolve_fail_at", "0")
+                except Exception:
+                    pass
+            return version
         except Exception as e:
+            # 失败退避：别让自动循环每轮都重调模型、再写一份半成品快照
+            try:
+                if self.store is not None:
+                    await self.store.set_state("last_evolve_fail_at", str(time.time()))
+            except Exception:
+                pass
             logger.warning(f"[hlp] 演化失败: {e!r}")
             return None
 
@@ -1373,7 +1477,7 @@ class HumanLikePersonality(Star):
         # 增量太少就别重算——每次重算模型可能给出不同结果，人格会飘
         floor = int(self.conf.get("evolve_min_new_atoms", 10) or 10)
         if prev is not None and prev.version > 0 and new_atoms < floor:
-            logger.info(
+            logger.debug(
                 f"[hlp] 只新增 {new_atoms} 条（<{floor}），跳过演化，保持第 {prev.version} 版"
             )
             return None
@@ -1505,6 +1609,7 @@ class HumanLikePersonality(Star):
             changed_by="llm",
             trigger_atom_ids=trigger_ids,
         )
+        await self._prune_snapshots()
         # 把「统一」校验的修正记进 events，/人格 why 能查到
         if coherence_issues:
             try:
@@ -1571,6 +1676,13 @@ class HumanLikePersonality(Star):
             return
         every = max(10, int(self.conf.get("evolve_every_atoms", 60) or 60))
         min_hours = max(1, int(self.conf.get("evolve_min_hours", 24) or 24))
+
+        # 失败退避：上一次演化抛异常后，先隔一会儿再试，别每轮都烧一次模型
+        fail_at = float(await self.store.get_state("last_evolve_fail_at", "0") or 0)
+        fail_wait = max(1.0, float(self.conf.get("evolve_fail_cooldown_minutes", 60) or 60)) * 60
+        if fail_at and (time.time() - fail_at) < fail_wait:
+            logger.debug("[hlp] 上次演化失败，退避中")
+            return
 
         last_at = float(await self.store.get_state("last_evolve_at", "0") or 0)
         if last_at and (time.time() - last_at) < min_hours * 3600:
@@ -2061,6 +2173,7 @@ class HumanLikePersonality(Star):
             reason=f"回滚到 v{version}",
             changed_by="rollback",
         )
+        await self._prune_snapshots()
         self.current = await self.store.latest()
         return new_v
 
@@ -2334,6 +2447,9 @@ class HumanLikePersonality(Star):
             lines.append(f"\nv{v} · {dim}")
             lines.append(f"  从：{str(e['old_value'])[:60]}")
             lines.append(f"  到：{str(e['new_value'])[:60]}")
+            why_txt = str(e.get("reason") or "").strip()
+            if why_txt:
+                lines.append(f"  为什么：{why_txt[:80]}")
             try:
                 ids = json.loads(e.get("trigger_atom_ids") or "[]")
             except Exception:
